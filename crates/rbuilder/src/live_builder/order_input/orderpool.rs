@@ -258,6 +258,41 @@ impl OrderPool {
         true
     }
 
+    /// Retains only the mempool txs for which `keep` returns true and updates `mempool_txs_size`
+    /// and `mempool_detector` for the dropped ones.
+    fn retain_mempool_txs<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&Instant, &Order) -> bool,
+    {
+        let mut removed_size = 0;
+        let mut removed_hashes = Vec::new();
+        self.mempool_txs.retain(|(order, inserted_time)| {
+            let retain = keep(inserted_time, order);
+            if !retain {
+                removed_size += Self::measure_tx(order);
+                if let Order::Tx(mempool_tx) = order.as_ref() {
+                    removed_hashes.push(mempool_tx.tx_with_blobs.hash());
+                }
+            }
+            retain
+        });
+        self.mempool_txs_size -= removed_size;
+        for hash in removed_hashes {
+            self.mempool_detector.remove_tx(hash);
+        }
+    }
+
+    /// Drops the mempool txs whose age is above `time_to_keep_mempool_txs`.
+    ///
+    /// Unlike [`Self::head_updated`] it needs no state provider, so it can run on a timer even
+    /// while no new header arrives (for example while the builder has no slot to build for).
+    pub fn drop_expired_mempool_txs(&mut self) {
+        let time_to_keep_mempool_txs = self.time_to_keep_mempool_txs;
+        self.retain_mempool_txs(|inserted_time, _| {
+            inserted_time.elapsed() <= time_to_keep_mempool_txs
+        });
+    }
+
     /// Should be called when last block is updated.
     /// It's slow but since it only happens at the start of the block it does now matter.
     /// It clears old txs from the mempool and old bundle_cancellations.
@@ -267,17 +302,9 @@ impl OrderPool {
             .retain(|block_number, _| *block_number > new_block_number);
         self.bundles_for_current_block.clear();
         // remove mempool txs by nonce, time
-        self.mempool_txs.retain(|(order, time)| {
-            let retain =
-                Self::must_retain_order(time, order, new_state, &self.time_to_keep_mempool_txs);
-            if !retain {
-                self.mempool_txs_size -= Self::measure_tx(order);
-                if let Order::Tx(mempool_tx) = order.as_ref() {
-                    self.mempool_detector
-                        .remove_tx(mempool_tx.tx_with_blobs.hash());
-                }
-            }
-            retain
+        let time_to_keep_mempool_txs = self.time_to_keep_mempool_txs;
+        self.retain_mempool_txs(|inserted_time, order| {
+            Self::must_retain_order(inserted_time, order, new_state, &time_to_keep_mempool_txs)
         });
         //remove old bundle cancellations
         while let Some((_, oldest_time)) = self.bundle_cancellations.front() {
@@ -311,5 +338,65 @@ impl OrderPool {
                 0
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::test_utils::tx;
+    use rbuilder_primitives::MempoolTx;
+
+    fn add_mempool_tx(pool: &mut OrderPool, tx_hash: u64) -> Arc<Order> {
+        let order: Arc<Order> = Arc::new(Order::Tx(MempoolTx::new(tx(tx_hash))));
+        pool.process_order(&order);
+        order
+    }
+
+    #[test]
+    fn test_drop_expired_mempool_txs_keeps_fresh_txs() {
+        let mut pool = OrderPool::new(Duration::from_secs(60), Arc::new(MempoolTxsDetector::new()));
+        add_mempool_tx(&mut pool, 1);
+        add_mempool_tx(&mut pool, 2);
+        let size_before = pool.mempool_txs_size();
+
+        pool.drop_expired_mempool_txs();
+
+        assert_eq!(pool.content_count().0, 2);
+        assert_eq!(pool.mempool_txs_size(), size_before);
+    }
+
+    #[test]
+    fn test_drop_expired_mempool_txs_drops_only_expired_txs() {
+        let mut pool = OrderPool::new(Duration::from_secs(60), Arc::new(MempoolTxsDetector::new()));
+        add_mempool_tx(&mut pool, 1);
+        let fresh_order = add_mempool_tx(&mut pool, 2);
+        pool.mempool_txs[0].1 = Instant::now() - Duration::from_secs(120);
+
+        pool.drop_expired_mempool_txs();
+
+        assert_eq!(pool.content_count().0, 1);
+        assert_eq!(pool.mempool_txs.len(), 1);
+        assert_eq!(pool.mempool_txs[0].0.id(), fresh_order.id());
+        assert_eq!(
+            pool.mempool_txs_size(),
+            OrderPool::measure_tx(fresh_order.as_ref())
+        );
+    }
+
+    #[test]
+    fn test_drop_expired_mempool_txs_removes_expired_tx_from_mempool_detector() {
+        let detector = Arc::new(MempoolTxsDetector::new());
+        let mut pool = OrderPool::new(Duration::from_secs(60), detector.clone());
+        let tx_with_blobs = tx(7);
+        detector.add_tx(tx_with_blobs.hash());
+        pool.process_order(&Arc::new(Order::Tx(MempoolTx::new(tx_with_blobs.clone()))));
+        pool.mempool_txs[0].1 = Instant::now() - Duration::from_secs(120);
+
+        pool.drop_expired_mempool_txs();
+
+        assert!(pool.mempool_txs.is_empty());
+        assert_eq!(pool.mempool_txs_size(), 0);
+        assert!(!detector.is_mempool(&tx_with_blobs));
     }
 }
