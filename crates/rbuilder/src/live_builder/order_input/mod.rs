@@ -367,7 +367,12 @@ pub fn expand_path(path: &Path) -> eyre::Result<PathBuf> {
     Ok(PathBuf::from(shellexpand::full(path_str)?.into_owned()))
 }
 
-/// Performs maintenance operations on every new header by calling OrderPool::head_updated.
+/// How often the clean orderpool job drops expired mempool txs and refreshes the order pool
+/// metrics even when no header arrives (for example while the builder has no slot to build for).
+const CLEAN_ORDERPOOL_INTERVAL: Duration = Duration::from_secs(12);
+
+/// Performs maintenance operations on every new header by calling OrderPool::head_updated,
+/// and periodically drops expired mempool txs so they do not accumulate while no header arrives.
 /// Also calls some functions to generate metrics.
 async fn spawn_clean_orderpool_job<P>(
     header_receiver: mpsc::Receiver<Header>,
@@ -382,6 +387,9 @@ where
 
     let handle = tokio::spawn(async move {
         info!("Clean orderpool job: started");
+
+        let mut clean_timer = tokio::time::interval(CLEAN_ORDERPOOL_INTERVAL);
+        clean_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
@@ -420,6 +428,22 @@ where
                         }
                         break;
                     }
+                },
+                _ = clean_timer.tick() => {
+                    let mut orderpool = orderpool.lock();
+                    let start = Instant::now();
+
+                    orderpool.drop_expired_mempool_txs();
+
+                    let update_time = start.elapsed();
+                    let (tx_count, bundle_count) = orderpool.content_count();
+                    set_ordepool_stats(tx_count, bundle_count, orderpool.mempool_txs_size());
+                    debug!(
+                        tx_count,
+                        bundle_count,
+                        update_time_ms = update_time.as_millis(),
+                        "Dropped expired mempool txs"
+                    );
                 },
                 _ = global_cancellation.cancelled() => {
                     info!("Clean orderpool job: received cancellation signal");
