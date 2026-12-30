@@ -16,9 +16,21 @@ async fn main() -> eyre::Result<()> {
     let cli = Cli::parse();
 
     let config_path = &cli.config;
-    let _: Config = load_toml_config(config_path)?;
+    let config: Config = load_toml_config(config_path)?;
 
-    println!("Config file '{}' is valid", config_path.display());
+    let problems = config.validate();
+    if problems.is_empty() {
+        println!("Config file '{}' is valid", config_path.display());
+        return Ok(());
+    }
 
-    Ok(())
+    for problem in &problems {
+        eprintln!("Config error: {problem}");
+    }
+    eprintln!(
+        "Config file '{}' has {} error(s)",
+        config_path.display(),
+        problems.len()
+    );
+    std::process::exit(1);
 }
