@@ -300,68 +300,135 @@ impl L1Config {
             .into()
     }
 
+    /// Relay configs by name: the built-in defaults, with the configured `[[relays]]` replacing
+    /// the entries they share a name with.
+    fn relay_configs(&self) -> HashMap<String, RelayConfig> {
+        let mut relay_configs = DEFAULT_RELAYS.clone();
+        // Update relay configs from user configuration - replace if found
+        for relay in &self.relays {
+            relay_configs.insert(relay.name.clone(), relay.clone());
+        }
+        relay_configs
+    }
+
+    /// Static checks on the relay configuration. Makes no network requests.
+    ///
+    /// Mirrors what [`Self::create_relays`] refuses at startup and collects every problem.
+    pub fn validate_relays(&self) -> Vec<String> {
+        let relay_configs = self.relay_configs();
+        let mut problems = Vec::new();
+        let mut slot_info_relays = 0;
+        for relay_name in self.relays_ids().relays() {
+            let Some(relay_config) = relay_configs.get(relay_name) else {
+                problems.push(format!("Relay {} not found in relays list", relay_name));
+                continue;
+            };
+            let relay_problems = Self::relay_problems(relay_config);
+            if relay_config.mode.gets_slot_info() && relay_problems.is_empty() {
+                slot_info_relays += 1;
+            }
+            problems.extend(relay_problems);
+        }
+        if slot_info_relays == 0 {
+            problems.push("No relays enabled for getting slot info".to_string());
+        }
+        problems
+    }
+
+    /// Static problems of a single relay config: its urls, its submit config and the values in
+    /// it.
+    fn relay_problems(relay_config: &RelayConfig) -> Vec<String> {
+        let mut problems = Vec::new();
+        if let Err(problem) = Self::parse_relay_url(relay_config) {
+            problems.push(problem);
+        }
+        if let Some(grpc_url) = &relay_config.grpc_url {
+            if let Err(err) = tonic::transport::Endpoint::try_from(grpc_url.clone()) {
+                problems.push(format!(
+                    "Failed to parse relay grpc url. Error = {err}. Url = {grpc_url}"
+                ));
+            }
+        }
+        if relay_config.mode.submits_bids() {
+            if let Some(submit_config) = &relay_config.submit_config {
+                if let Some(max_bid_eth) = &submit_config.max_bid_eth {
+                    if let Err(err) = parse_ether(max_bid_eth) {
+                        problems.push(format!("Failed to parse max bid: {}", err));
+                    }
+                }
+                if let Some(optimistic_v3_max_bid_eth) = &submit_config.optimistic_v3_max_bid_eth {
+                    if let Err(err) = parse_ether(optimistic_v3_max_bid_eth) {
+                        problems.push(format!("Failed to parse optimistic v3 max bid: {}", err));
+                    }
+                }
+            } else {
+                problems.push(format!(
+                    "Relay {} in mode {:?} has no submit config",
+                    relay_config.name, relay_config.mode
+                ));
+            }
+        }
+        problems
+    }
+
+    fn parse_relay_url(relay_config: &RelayConfig) -> Result<Url, String> {
+        relay_config.url.parse().map_err(|err| {
+            format!(
+                "Failed to parse relay url. Error = {err}. Url = {}",
+                relay_config.url
+            )
+        })
+    }
+
     pub fn create_relays(
         &self,
     ) -> eyre::Result<(
         Vec<MevBoostRelayBidSubmitter>,
         Vec<MevBoostRelaySlotInfoProvider>,
     )> {
-        let mut relay_configs = DEFAULT_RELAYS.clone();
-        // Update relay configs from user configuration - replace if found
-        for relay in self.relays.clone() {
-            relay_configs.insert(relay.name.clone(), relay);
-        }
+        let relay_configs = self.relay_configs();
         // For backwards compatibility: add all user-configured relays to enabled_relays
         let effective_enabled_relays = self.relays_ids();
         // Create enabled relays
         let mut submitters = Vec::new();
         let mut slot_info_providers = Vec::new();
         for relay_name in effective_enabled_relays.relays().iter() {
-            match relay_configs.get(relay_name) {
-                Some(relay_config) => {
-                    let url = match relay_config.url.parse() {
-                        Ok(url) => url,
-                        Err(err) => {
-                            eyre::bail!(
-                                "Failed to parse relay url. Error = {err}. Url = {}",
-                                relay_config.url
-                            );
-                        }
-                    };
-                    let mut client = RelayClient::from_url(
-                        url,
-                        relay_config.authorization_header.clone(),
-                        relay_config.builder_id_header.clone(),
-                        relay_config.api_token_header.clone(),
-                        relay_config.is_bloxroute,
-                        relay_config.bloxroute_rproxy_regions.clone(),
-                        relay_config.bloxroute_rproxy_only,
-                        relay_config
-                            .ask_for_filtering_validators
-                            .unwrap_or(DEFAULT_ASK_FOR_FILTERING_VALIDATORS),
-                        relay_config
-                            .can_ignore_gas_limit
-                            .unwrap_or(DEFAULT_CAN_IGNORE_GAS_LIMIT),
-                    );
-                    if let Some(grpc_url) = relay_config.grpc_url.clone() {
-                        let grpc_client = Arc::new(TokioMutex::new(
-                            bloxroute_grpc::types::relay_client::RelayClient::new(
-                                tonic::transport::Endpoint::try_from(grpc_url)?.connect_lazy(),
-                            ),
-                        ));
-                        client = client.with_grpc_client(grpc_client);
-                    }
-                    Self::create_relay_sub_objects(
-                        relay_config,
-                        client,
-                        &mut submitters,
-                        &mut slot_info_providers,
-                    )?;
-                }
-                None => {
-                    return Err(eyre::eyre!("Relay {} not found in relays list", relay_name));
-                }
+            let Some(relay_config) = relay_configs.get(relay_name) else {
+                return Err(eyre::eyre!("Relay {} not found in relays list", relay_name));
+            };
+            if let Some(problem) = Self::relay_problems(relay_config).first() {
+                return Err(eyre::eyre!("{}", problem));
             }
+            let url = Self::parse_relay_url(relay_config).map_err(|err| eyre::eyre!("{}", err))?;
+            let mut client = RelayClient::from_url(
+                url,
+                relay_config.authorization_header.clone(),
+                relay_config.builder_id_header.clone(),
+                relay_config.api_token_header.clone(),
+                relay_config.is_bloxroute,
+                relay_config.bloxroute_rproxy_regions.clone(),
+                relay_config.bloxroute_rproxy_only,
+                relay_config
+                    .ask_for_filtering_validators
+                    .unwrap_or(DEFAULT_ASK_FOR_FILTERING_VALIDATORS),
+                relay_config
+                    .can_ignore_gas_limit
+                    .unwrap_or(DEFAULT_CAN_IGNORE_GAS_LIMIT),
+            );
+            if let Some(grpc_url) = relay_config.grpc_url.clone() {
+                let grpc_client = Arc::new(TokioMutex::new(
+                    bloxroute_grpc::types::relay_client::RelayClient::new(
+                        tonic::transport::Endpoint::try_from(grpc_url)?.connect_lazy(),
+                    ),
+                ));
+                client = client.with_grpc_client(grpc_client);
+            }
+            Self::create_relay_sub_objects(
+                relay_config,
+                client,
+                &mut submitters,
+                &mut slot_info_providers,
+            )?;
         }
         if slot_info_providers.is_empty() {
             return Err(eyre::eyre!("No relays enabled for getting slot info"));
@@ -659,6 +726,28 @@ where
 }
 
 impl Config {
+    /// Runs the static configuration checks that would otherwise only fail when the builder
+    /// starts. Makes no network requests and does not open the database.
+    ///
+    /// Returns every problem found; an empty list means the configuration passed.
+    pub fn validate(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for builder_name in &self.base_config.live_builders {
+            if !self
+                .builders
+                .iter()
+                .any(|builder| &builder.name == builder_name)
+            {
+                problems.push(format!(
+                    "Builder {} not found in builders list",
+                    builder_name
+                ));
+            }
+        }
+        problems.extend(self.l1_config.validate_relays());
+        problems
+    }
+
     fn live_builders(&self) -> eyre::Result<Vec<BuilderConfig>> {
         self.base_config
             .live_builders
@@ -1351,6 +1440,148 @@ mod test {
         assert_eq!(
             found,
             fixed_bytes!("00000001aaf2630a2874a74199f4b5d11a7d6377f363a236271bff4bf8eb4ab3")
+        );
+    }
+
+    fn config_with_slot_info_relay() -> Config {
+        let mut config = Config::default();
+        config.l1_config.enabled_relays = vec!["flashbots".to_string()];
+        config
+    }
+
+    #[test]
+    fn test_validate_accepts_config_with_known_builder_and_relay() {
+        let config = config_with_slot_info_relay();
+
+        assert_eq!(config.validate(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_validate_collects_every_missing_builder() {
+        let mut config = config_with_slot_info_relay();
+        config
+            .base_config
+            .live_builders
+            .push("missing-builder-1".to_string());
+        config
+            .base_config
+            .live_builders
+            .push("missing-builder-2".to_string());
+
+        assert_eq!(
+            config.validate(),
+            vec![
+                "Builder missing-builder-1 not found in builders list".to_string(),
+                "Builder missing-builder-2 not found in builders list".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_validate_reports_relay_not_in_relays_list() {
+        let mut config = config_with_slot_info_relay();
+        config
+            .l1_config
+            .enabled_relays
+            .push("unknown-relay".to_string());
+
+        assert_eq!(
+            config.validate(),
+            vec!["Relay unknown-relay not found in relays list".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_validate_reports_unparsable_relay_url() {
+        let mut config = config_with_slot_info_relay();
+        config.l1_config.relays.push(RelayConfig {
+            name: "bad-url".to_string(),
+            url: "not a url".to_string(),
+            mode: RelayMode::GetSlotInfoOnly,
+            ..Default::default()
+        });
+
+        let problems = config.validate();
+
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].starts_with("Failed to parse relay url. Error = "));
+    }
+
+    #[test]
+    fn test_validate_reports_relay_without_submit_config() {
+        let mut config = config_with_slot_info_relay();
+        config.l1_config.relays.push(RelayConfig {
+            name: "no-submit-config".to_string(),
+            url: "http://localhost:18550".to_string(),
+            mode: RelayMode::Full,
+            submit_config: None,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            config.validate(),
+            vec!["Relay no-submit-config in mode Full has no submit config".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_validate_reports_invalid_max_bid() {
+        let mut config = config_with_slot_info_relay();
+        config.l1_config.relays.push(RelayConfig {
+            name: "bad-max-bid".to_string(),
+            url: "http://localhost:18550".to_string(),
+            mode: RelayMode::Full,
+            submit_config: Some(RelaySubmitConfig {
+                max_bid_eth: Some("not-a-number".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let problems = config.validate();
+
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].starts_with("Failed to parse max bid: "));
+    }
+
+    #[test]
+    fn test_validate_reports_no_relay_with_slot_info() {
+        let config = Config::default();
+
+        assert_eq!(
+            config.validate(),
+            vec!["No relays enabled for getting slot info".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_validate_live_example_config() {
+        let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.push("../../examples/config/rbuilder/config-live-example.toml");
+        let config: Config = load_toml_config(p).expect("Config load");
+
+        assert_eq!(config.validate(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_validate_playground_config() {
+        let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.push("../../examples/config/rbuilder/config-playground.toml");
+        let config: Config = load_toml_config(p).expect("Config load");
+
+        assert_eq!(config.validate(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_validate_backtest_example_config_has_no_relays() {
+        // The backtest example never starts the live builder and has no relays configured.
+        let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.push("../../examples/config/rbuilder/config-backtest-example.toml");
+        let config: Config = load_toml_config(p).expect("Config load");
+
+        assert_eq!(
+            config.validate(),
+            vec!["No relays enabled for getting slot info".to_string()]
         );
     }
 }

@@ -194,6 +194,7 @@ bench-prettify: ## Prettifies the latest Criterion report
 
 .PHONY: validate-config
 validate-config: ## Validate the correctness of the configuration files
-	@for CONFIG in $(shell ls config-*.toml); do \
-		cargo run --bin validate-config -- --config $$CONFIG; \
+	@for CONFIG in $(shell ls examples/config/rbuilder/config-*.toml | grep -v config-backtest-example.toml); do \
+		echo "Validating $$CONFIG"; \
+		cargo run --bin validate-config -- --config $$CONFIG || exit 1; \
 	done
